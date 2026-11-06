@@ -32,6 +32,12 @@ MANIFEST
 *.manifest
 *.spec
 
+**/.venv-*
+**/.venv
+/data
+/dataset
+/models
+
 # Installer logs
 pip-log.txt
 pip-delete-this-directory.txt
