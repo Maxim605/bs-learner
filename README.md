@@ -65,6 +65,16 @@ RusPersonality в репозиторий не входит. Корпус при�
 - `cards.csv` (разделитель `;`, UTF-8 с BOM): машинные поля карточки. Поля эксперта пустые. Пересекающиеся кандидаты склеиваются в одну цитату; основной цвет у сигнала, который сильнее превысил свой порог, остальное уходит в доп. коды.
 - `domain_vocab.csv`: формы, прошедшие игнор-лист, по среднему z.
 
+## Разметка v2
+
+Правила по цветам методики поверх синтаксиса `natasha`; MLM нужна только для подсказки исправления опечаток. Что изменилось и как это сравнивается со старым прогоном — в `Разметка_v2.md`.
+
+    python markup_v2.py --out_dir data/markup_v2
+    python compare_markup.py --run "v2=data/markup_v2/result.jsonl"
+    python essays_to_docx.py --cards data/markup_v2/cards.csv --out data/markup_v2/essays_marked.docx
+
+`--no_mlm` убирает подсказку опечаток. `--images` включает жёлтые «образы» по log P (`--image_model domain` — LoRA по фолдам из `train_domain_oof.py`, `base` — RuBERT); на эталоне они снижали точность жёлтого. Значения log P кэшируются в `data/markup_v2_lp_cache.json`.
+
 ## Параметры
 
 - `--z_thr` (2.0) — порог на робастный z. `--z_stat mean` возвращает среднее и обычное СКО.

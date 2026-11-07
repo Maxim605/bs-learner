@@ -42,8 +42,11 @@ class WholeWordCollator:
     символов уже нет, границы слова остаются в префиксе ##.
     """
 
-    def __init__(self, tokenizer, mlm_probability=0.15, seed=42):
+    def __init__(self, tokenizer, mlm_probability=0.15, seed=42, pad_to=None):
         self.tokenizer = tokenizer
+        # На Arc новая ширина батча — новое ядро, и на нём Level Zero падает
+        # с OUT_OF_RESOURCES. Одна ширина на всё обучение.
+        self.pad_to = pad_to
         self.mlm_probability = mlm_probability
         self.rng = random.Random(seed)
         self.mask_id = tokenizer.mask_token_id
@@ -53,7 +56,7 @@ class WholeWordCollator:
 
     def __call__(self, features):
         sequences = [feature["input_ids"] for feature in features]
-        width = max(len(seq) for seq in sequences)
+        width = max([len(seq) for seq in sequences] + [self.pad_to or 0])
         input_ids = torch.full((len(sequences), width), self.pad_id, dtype=torch.long)
         labels = torch.full((len(sequences), width), -100, dtype=torch.long)
         for row, seq in enumerate(sequences):
@@ -88,6 +91,22 @@ class WholeWordCollator:
                         input_ids[row, index] = self.rng.randrange(self.vocab)
         attention = input_ids.ne(self.pad_id).long()
         return {"input_ids": input_ids, "attention_mask": attention, "labels": labels}
+
+
+def fill_tail(blocks, width, donors):
+    """Короткий последний блок добивается токенами из начала корпуса.
+
+    На Arc 140T нули в attention_mask роняют Level Zero (OUT_OF_RESOURCES) даже
+    на forward без градиента. Паддинга в батче быть не должно.
+    """
+    out = list(blocks)
+    pool = [t for b in donors for t in b[1:-1]]
+    for i, b in enumerate(out):
+        need = width - len(b)
+        if need > 0 and pool:
+            filler = (pool * (need // max(1, len(pool)) + 1))[:need]
+            out[i] = b[:-1] + filler + [b[-1]]
+    return out
 
 
 def xpu_device():
@@ -213,6 +232,8 @@ def train(args):
     val_blocks = make_blocks(val_docs, tokenizer, used_len)[0] if val_docs else []
     if len(val_blocks) < 1:
         val_blocks = []
+    val_blocks = fill_tail(val_blocks, used_len, val_blocks + blocks)
+    blocks = fill_tail(blocks, used_len, blocks)
     print(
         f"docs={len(docs)} blocks={len(blocks)} val_blocks={len(val_blocks)} "
         f"max_len={used_len}",
@@ -280,16 +301,22 @@ def train(args):
         store_meta({"best_val": current, "best_epoch": epoch})
         print(f"лучший адаптер: эпоха {epoch} val {current:.4f}", flush=True)
 
-    collator = WholeWordCollator(tokenizer, seed=args.seed)
+    collator = WholeWordCollator(tokenizer, seed=args.seed, pad_to=used_len)
     generator = torch.Generator()
     generator.manual_seed(args.seed)
     train_loader = DataLoader(
         ChunkDataset(blocks), batch_size=args.batch_size, shuffle=True,
         collate_fn=collator, generator=generator,
     )
-    val_loader = DataLoader(
-        ChunkDataset(val_blocks), batch_size=args.batch_size, shuffle=False, collate_fn=collator
-    ) if val_blocks else None
+    # Маски валидации фиксируются один раз: на малом корпусе случайная маска
+    # двигает val loss той же модели от 1.56 до 2.19, и ранняя остановка
+    # реагировала бы на маску, а не на обучение.
+    val_collator = WholeWordCollator(tokenizer, seed=args.seed + 1000, pad_to=used_len)
+    val_loader = [
+        val_collator([{"input_ids": b} for b in val_blocks[i:i + args.batch_size]])
+        for _ in range(args.val_repeats)
+        for i in range(0, len(val_blocks), args.batch_size)
+    ] if val_blocks else None
 
     optimizer = torch.optim.AdamW(
         [p for p in model.parameters() if p.requires_grad], lr=args.lr, weight_decay=0.01
@@ -398,6 +425,7 @@ def train(args):
         "docs": len(docs),
         "blocks": len(blocks),
         "val_blocks": len(val_blocks),
+        "val_repeats": args.val_repeats,
         "trainable_params": trainable,
         "best_epoch": best_epoch,
         "early_stopped": stopped,
@@ -434,6 +462,8 @@ def main():
     ap.add_argument("--alpha", type=int, default=16)
     ap.add_argument("--dropout", type=float, default=0.0)
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--val_repeats", type=int, default=1,
+                    help="сколько разных фиксированных масок на каждый блок валидации")
     args = ap.parse_args()
     train(args)
 
