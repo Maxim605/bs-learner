@@ -80,6 +80,7 @@ docs/_build/
 
 # PyBuilder
 .pybuilder/
+hermes-offline-installer/
 target/
 
 # Jupyter Notebook
