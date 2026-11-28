@@ -134,6 +134,19 @@ def clip_spans(spans, start, end):
     return clipped
 
 
+def _shade_run(run, color):
+    """Заливка фона run'а: рисуется везде, в отличие от w:highlight cyan/darkMagenta."""
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+
+    hex_color = f"{color[0]:02X}{color[1]:02X}{color[2]:02X}"
+    properties = run._r.get_or_add_rPr()
+    shading = OxmlElement("w:shd")
+    shading.set(qn("w:fill"), hex_color)
+    shading.set(qn("w:val"), "clear")
+    properties.append(shading)
+
+
 def build_document(essays, cards_by_id):
     from docx import Document
     from docx.enum.text import WD_COLOR_INDEX
@@ -165,6 +178,7 @@ def build_document(essays, cards_by_id):
     for label in ("жёлтый", "синий", "фиолетовый", "красный"):
         run = legend.add_run(label)
         run.font.highlight_color = highlight[label]
+        _shade_run(run, swatch[label])
         legend.add_run("  ")
 
     used = set()
@@ -186,6 +200,7 @@ def build_document(essays, cards_by_id):
                 run.font.size = Pt(12)
                 if span is not None and chunk.strip():
                     run.font.highlight_color = highlight.get(span["color"], WD_COLOR_INDEX.YELLOW)
+                    _shade_run(run, swatch.get(span["color"], swatch["жёлтый"]))
         if spans:
             table = document.add_table(rows=1, cols=3)
             table.style = "Table Grid"

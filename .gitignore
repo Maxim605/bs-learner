@@ -37,6 +37,7 @@ MANIFEST
 /data
 /dataset
 /models
+/hermes-offline-installer
 
 # Installer logs
 pip-log.txt
