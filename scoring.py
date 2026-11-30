@@ -25,6 +25,7 @@ import re
 import statistics
 from collections import defaultdict
 
+import numpy as np
 import torch
 
 from lexicon import DEFAULT_IGNORE, IgnoreList, is_function_word
@@ -259,8 +260,7 @@ class DomainDiffScorer:
                     seq = list(seq0)
                     for p in mask_pos:
                         seq[p] = mask_id
-                    queries = [(index_of[wid], p, seq0[p]) for p in query_pos]
-                    rows.append((seq, queries))
+                    rows.append((seq, [(index_of[wid], p, seq0[p]) for p in query_pos]))
         return words, rows
 
     @torch.inference_mode()
@@ -268,25 +268,35 @@ class DomainDiffScorer:
         out = []
         if not rows:
             return out
-        pad_id = self.tok.pad_token_id if self.tok.pad_token_id is not None else 0
-        order = sorted(range(len(rows)), key=lambda i: len(rows[i][0]))
-        for start in range(0, len(order), self.batch_size):
-            chunk = [rows[i] for i in order[start:start + self.batch_size]]
-            maxlen = max(len(ids) for ids, _ in chunk)
-            x = torch.full((len(chunk), maxlen), pad_id, dtype=torch.long, device=self.device)
-            attn = torch.zeros_like(x)
-            for bi, (ids, _) in enumerate(chunk):
-                n = len(ids)
-                x[bi, :n] = torch.tensor(ids, dtype=torch.long, device=self.device)
-                attn[bi, :n] = 1
-            logp = model(input_ids=x, attention_mask=attn).logits.float().log_softmax(-1)
-            for bi, (_, queries) in enumerate(chunk):
-                for key, pos, tgt in queries:
-                    row = logp[bi, pos]
-                    lp = row[tgt].item()
-                    prob = row.exp()
-                    odd = torch.relu(prob - prob[tgt]).sum().item()
-                    out.append((key, lp, odd))
+        norm = []
+        for row in rows:
+            if len(row) == 2:
+                row = (0, row[0], row[1])
+            norm.append(row)
+        # Группируем по точной длине: на XPU маска с паддингом ломает Level Zero,
+        # а последовательности одной длины можно прогонять без attention_mask.
+        by_len = defaultdict(list)
+        for i, (_, seq, _) in enumerate(norm):
+            by_len[len(seq)].append(i)
+        with torch.inference_mode():
+            for length, idxs in by_len.items():
+                for start in range(0, len(idxs), self.batch_size):
+                    chunk = [norm[i] for i in idxs[start:start + self.batch_size]]
+                    x = torch.tensor([seq for _, seq, _ in chunk],
+                                     dtype=torch.long, device=self.device)
+                    logp = model(input_ids=x).logits.float().log_softmax(-1)
+                    # На XPU расширенная индексация по vocab расходует слишком много
+                    # памяти; переносим логиты на CPU и выбираем позиции уже там.
+                    arr = logp.cpu().numpy()
+                    keys, lps, odds = [], [], []
+                    for bi, (key, _, queries) in enumerate(chunk):
+                        for k, pos, tgt in queries:
+                            row = arr[bi, pos]
+                            prob = np.exp(row)
+                            keys.append(k)
+                            lps.append(float(row[tgt]))
+                            odds.append(float(np.maximum(0.0, prob - prob[tgt]).sum()))
+                    out.extend(zip(keys, lps, odds))
         return out
 
     def score_text(self, text, essay_id=None):
@@ -315,6 +325,11 @@ class DomainDiffScorer:
                     words[key]["odd"][name] = odd
                     words[key]["n_sub"] = n
         return {"id": essay_id, "text": text, "words": words}
+
+    def score_text_batch(self, records):
+        """Потонный перебор записей: отдаёт результат сразу после каждого текста."""
+        for rec in records:
+            yield self.score_text(rec.get("text", ""), essay_id=rec.get("id"))
 
 
 def fit_stats(scored, domains, how="robust", ignore=None):

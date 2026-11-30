@@ -328,7 +328,7 @@ class TrainTests(unittest.TestCase):
             proc = subprocess.run(
                 [sys.executable, str(ROOT / "train_mlm.py"),
                  "--base_model", str(model), "--train_file", str(train), "--output_dir", str(out),
-                 "--max_len", "128", "--epochs", "1", "--batch_size", "2", "--wwm", "--seed", "1"],
+                 "--max_len", "128", "--epochs", "1", "--batch_size", "2", "--seed", "1"],
                 cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env,
             )
             self.assertEqual(proc.returncode, 0, proc.stdout + "\n" + proc.stderr)

@@ -258,7 +258,7 @@ def main():
         per_device_train_batch_size=args.batch_size,
         per_device_eval_batch_size=args.batch_size,
         gradient_accumulation_steps=args.grad_accum,
-        warmup_ratio=0.06,
+        warmup_steps=0.0,
         weight_decay=0.01,
         eval_strategy="epoch" if use_eval else "no",
         save_strategy="no",

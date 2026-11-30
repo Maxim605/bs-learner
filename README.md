@@ -59,7 +59,100 @@ RusPersonality в репозиторий не входит. Корпус при�
 
 Маркер — это сдвиг вероятности между двумя моделями. Он не измеряет черту человека и не заменяет экспертную карточку методики.
 
-## Выход разметки эссе
+## Эксперимент: лексические маркеры по демографическим группам (author_profiling)
+
+Пайплайн сравнивает три независимо дообученные LoRA-модели на одном и том же
+задаче восстановления маскированных токенов: `female`, `male` и `control`
+(сбалансированная смесь). Маркер — слово, которое специализированная модель
+ожидает сильнее, чем контрольная, с статистикой на уровне авторов.
+
+  python run_author_experiments.py --help   # полный список команд и флагов
+
+### Этапы
+
+  # 1. Подготовка корпусов (natural-only, авторы везде, балансировка, крайние
+  #    возрастные группы по квантилям)
+  python run_author_experiments.py prepare --scenario gender --seed 42
+
+  # 2. Дообучить LoRA три модели (A, B, control) на выровненных корпусах.
+  #    Обучение на Arc 140T в fp32, batch 1, grad_accum 8, max_len 96.
+  python run_author_experiments.py train --scenario gender --batch_size 1 \
+      --grad_accum 8 --max_len 96 --epochs 2 --patience 1
+
+  # 3. Подсчёт PLL-word-l2r для трёх моделей над отложенными текстами.
+  #    --limit 60 — пилот: по 60 текстов на полюс; уберите для полного прогона.
+  python run_author_experiments.py score --scenario gender --split valid \
+      --models models/lora/gender.json --out data/author_profiling/gender_valid_scored.jsonl \
+      --batch_size 16 --max_len 96 --device xpu --limit 60
+  python run_author_experiments.py score --scenario gender --split test \
+      --models models/lora/gender.json --out data/author_profiling/gender_test_scored.jsonl \
+      --batch_size 16 --max_len 96 --device xpu --limit 60
+
+  # 4. Порог |D| калибруется внутри этапа 5 из валидационного файла
+  #    (author_markers.py -> calibrate_d_threshold).
+
+  # 5. Маркеры на тесте: D = G_female - G_male, перестановки по авторам, BH.
+  python run_author_experiments.py markers --scenario gender \
+      --input data/author_profiling/gender_test_scored.jsonl \
+      --validation data/author_profiling/gender_valid_scored.jsonl \
+      --pole_a female --pole_b male --out data/author_profiling/gender_markers.csv \
+      --background data/author_profiling/gender_background.json \
+      --alpha 0.05 --n_perm 300 --min_authors 2
+
+  # 6. Обогащение категориями Newman/Pennebaker (важно: --side обязателен).
+  python evaluate_theory.py --markers data/author_profiling/gender_markers.csv \
+      --background data/author_profiling/gender_background.json \
+      --trait gender --side female --out data/author_profiling/theory_gender_female.json
+  python evaluate_theory.py --markers data/author_profiling/gender_markers.csv \
+      --background data/author_profiling/gender_background.json \
+      --trait gender --side male --out data/author_profiling/theory_gender_male.json
+
+  # 7. Парная проверка: один автор, естественный текст и имитация чужого пола.
+  #    Входной jsonl строится из test.jsonl (поля gender_imitation / style_imitation),
+  #    подсчёт — обычный author_score.py с теми же тремя адаптерами.
+  python imitation_shift.py --scored data/author_profiling/gender_imitation_scored.jsonl \
+      --trait gender --out data/author_profiling/imitation_gender_report.json
+
+### Вспомогательные файлы
+
+- `models/lora/gender.json` — `{"female": ..., "male": ..., "control": ...}`.
+- `data/author_profiling/prepared/gender/{female,male,control}/{train,valid,test}/texts.txt`
+  и `meta.json` (списки id для сопоставления со сплитами исходного jsonl).
+- `author_markers.py` — ядро: построение матрицы «основа × автор», G_A/G_B, D,
+  перестановочный тест, BH-коррекция, CSV карточки.
+- `theory_lexicons.py` / `evaluate_theory.py` — ручные адаптации
+  Newman et al. (2008) и Pennebaker & Stone (2003) на русском; заполнители,
+  не замена экспертной оценки.
+- `imitation_shift.py` — парный отчёт: сдвиг оценки того же автора от
+  естественного текста к имитации (с контролем без гендерной имитации).
+
+### Пилотные результаты (пациент: gender, 60 текстов на полюс)
+
+- Три адаптера `DeepPavlov/rubert-base-cased` (female/male/control), 2 эпохи,
+  val loss 2.86 / 3.03 / 3.02, XPU fp32. Обучающие корпуса — только
+  `no_any_imitation`, выровнены по числу авторов и возрасту.
+- На валидации порог |D| с семейной поправкой оказался 3.61; при 60 текстах
+  на полюс ни один основ не прошёл ни этот порог, ни BH q<0.05. Это низкая
+  мощность пилота, а не доказательство отсутствия различий: для основного
+  прогона уберите `--limit` и добавьте повторы с разными seed.
+- Парная имитация дала ожидаемый сдвиг: 40 авторов, средняя разница
+  `(S_female - S_male)` между имитацией и естественным текстом 0.032,
+  70% авторов в ожидаемую сторону, точный тест знаков p=0.017,
+  перестановочный p=0.013. Контроль (смена стиля без гендерной имитации):
+  0.003, p=0.875; сдвиг слабее, чем при имитации. Это наиболее сильный
+  эмпирический результат пилота: метод чувствителен к известному изменению
+  речевого паттерна одного и того же автора.
+- Возрастной пилот (young/old/control, по 30 текстов на полюс): три адаптера
+  обучены, val loss 3.16 / 3.24 / 3.19; значимых маркеров и обогащения
+  категориями Pennebaker & Stone на этом объёме также нет. Порог |D| = 1.81.
+- Все метрики пилота: `data/author_profiling/experiment_summary.json`.
+
+Пути на Windows: переводятся слешем. При запуске в Git Bash/Shift-JIS-окружении
+используйте `/c/Users/...` или `--` отдельно от путей.
+
+## Прочие режимы
+
+(старый README содержится выше; здесь дополнение)
 
 - `result.jsonl`: слова с `lp`, `lp_sum`, `n_sub`, `odd`, `D`, `z`, `flag`, `pred_colors`; `phrases`; `cards`.
 - `cards.csv` (разделитель `;`, UTF-8 с BOM): машинные поля карточки. Поля эксперта пустые. Пересекающиеся кандидаты склеиваются в одну цитату; основной цвет у сигнала, который сильнее превысил свой порог, остальное уходит в доп. коды.

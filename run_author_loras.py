@@ -13,6 +13,7 @@ from pathlib import Path
 from prepare_author_profiling import SCENARIOS, prepare_corpus
 
 POLES = {
+    "gender": ("female", "male", "control"),
     "age": ("young", "old", "control"),
     "age_imitation": ("younger", "older", "natural"),
     "gender_imitation": ("as_female", "as_male", "natural"),
